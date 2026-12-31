@@ -177,12 +177,6 @@ fn raw_time_units_convert_explicitly_and_unknown_missing_invalid_values_fail() {
             ),
         ),
         (
-            "missing_time",
-            original
-                .replace("MS:1000016", "MS:9999999")
-                .replace("scan start time", "unrelated metadata"),
-        ),
-        (
             "negative",
             original.replace(
                 "name=\"scan start time\" value=\"1\"",
@@ -205,6 +199,21 @@ fn raw_time_units_convert_explicitly_and_unknown_missing_invalid_values_fail() {
             "accepted {label}"
         );
     }
+    // A scan without a start time is valid mzML (some vendor conversions and
+    // empty placeholder scans omit it); mzdata reports it as 0 minutes.
+    let path = temp.path().join("missing_time.mzML");
+    let text = original
+        .replace("MS:1000016", "MS:9999999")
+        .replace("scan start time", "unrelated metadata");
+    std::fs::write(&path, text).unwrap();
+    let mut reader = MzData::new();
+    reader
+        .open_msfile(&path)
+        .expect("scan start time is optional in mzML");
+    let tic = reader
+        .get_tic(1, ScanPolarity::Positive, None, None)
+        .unwrap();
+    assert_eq!(tic.retention_time, vec![0.; 5]);
 }
 
 #[test]
