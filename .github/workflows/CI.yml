@@ -14,6 +14,8 @@ env:
   # The tests start the desktop program; it must not look for updates on the internet.
   CHROMASCOPE_NO_UPDATE_CHECK: "1"
 
+# Pin the build toolchain: ashpd 0.8.1 (via rfd) does not compile on Rust 1.99+
+# after an upstream type-inference change; 1.98.0 still builds the same MSRV-compatible code.
 jobs:
   quality:
     name: Format, lint, and test
@@ -23,7 +25,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
 
@@ -90,7 +92,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.0
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
