@@ -208,8 +208,10 @@ pub(crate) fn validate_mzml(path: &Path, control: Option<&crate::jobs::JobContro
                 }
             }
             Event::End(tag) if tag.local_name().as_ref() == b"scan" => {
-                if scan_time.take() != Some(true) {
-                    return Err(invalid("scan start time metadata is missing"));
+                // A scan without a start time is valid mzML (some vendor files and
+                // empty placeholder spectra carry none); mzdata reports 0 minutes.
+                if scan_time.take().is_none() {
+                    return Err(invalid("scan metadata closing tag without opening scan"));
                 }
             }
             Event::End(tag) if tag.local_name().as_ref() == b"spectrum" => {
@@ -274,4 +276,74 @@ pub(crate) fn validate_mzml(path: &Path, control: Option<&crate::jobs::JobContro
     Err(invalid(
         "incomplete mzML root, spectrum count or scan metadata",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    fn minimal_mzml(scan_time: &str) -> String {
+        let mz = B64.encode(
+            [100.0f64, 200.0_f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let intensity = B64.encode(
+            [5.0f32, 50.0_f32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="r">
+    <spectrumList count="1">
+      <spectrum index="0" id="scan=1" defaultArrayLength="2">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan" value=""/>
+        <scanList count="1">
+          <scan>{scan_time}</scan>
+        </scanList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float" value=""/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression" value=""/>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array" value=""/>
+            <binary>{mz}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000521" name="32-bit float" value=""/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression" value=""/>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array" value=""/>
+            <binary>{intensity}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+    </spectrumList>
+  </run>
+</mzML>
+"#,
+        )
+    }
+
+    #[test]
+    fn scan_without_start_time_is_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-rt.mzML");
+        std::fs::write(&path, minimal_mzml("")).unwrap();
+        validate_mzml(&path, None).expect("a scan without scan start time is valid");
+    }
+
+    #[test]
+    fn invalid_scan_start_time_is_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-rt.mzML");
+        let cv = r#"<cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="-1" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/>"#;
+        std::fs::write(&path, minimal_mzml(cv)).unwrap();
+        let error = validate_mzml(&path, None).unwrap_err().to_string();
+        assert!(error.contains("negative"), "{error}");
+    }
 }
