@@ -724,6 +724,17 @@ fn interactions(
     });
 }
 
+/// X-axis range with padding when every peak in the spectrum shares one m/z.
+/// Without it egui auto-fits the axis to the bar itself, so one peak fills the plot.
+fn single_peak_x_bounds(mz: &[f64]) -> Option<(f64, f64)> {
+    let first = *mz.first()?;
+    if !first.is_finite() || mz.iter().any(|&value| value != first) {
+        return None;
+    }
+    let margin = (first.abs() * 0.05).max(1.0);
+    Some((first - margin, first + margin))
+}
+
 /// Plots the mass spectrum bar chart for the active file's cached spectrum.
 pub fn plot_mass_spectrum(app: &mut MzViewerApp, ui: &mut egui::Ui) -> egui::Response {
     if let Some(active_id) = app.active_file_id {
@@ -743,12 +754,27 @@ pub fn plot_mass_spectrum(app: &mut MzViewerApp, ui: &mut egui::Ui) -> egui::Res
                     .then_some(app.workspace.spectrum_bounds)
                     .flatten();
                 app.workspace.apply_spectrum_bounds = false;
+                if mz.is_empty() {
+                    app.workspace.spectrum_bounds = None;
+                    return ui
+                        .centered_and_justified(|ui| ui.weak("No peaks recorded in this spectrum."))
+                        .response;
+                }
                 let mut spectrum_bounds = None;
                 // Headroom above the base peak keeps its hover tooltip clear of the divider.
                 let headroom = intensity.iter().fold(0.0_f64, |m, &i| m.max(i.into())) * 1.35;
-                let response = super::plot_controls::plot_bare(ui, "mass_spectrum")
+                let mut plot = super::plot_controls::plot_bare(ui, "mass_spectrum")
                     .include_y(headroom)
-                    .width(ui.available_width() * 0.99)
+                    .width(ui.available_width() * 0.99);
+                // A one-peak spectrum would auto-fit the x-axis to the bar's own
+                // width, drawing one giant filled rectangle. Keep a real x window
+                // around the peak instead.
+                if restore_bounds.is_none() {
+                    if let Some((min, max)) = single_peak_x_bounds(&mz) {
+                        plot = plot.include_x(min).include_x(max);
+                    }
+                }
+                let response = plot
                     .height(ui.available_height())
                     .x_axis_label("m/z (Th)")
                     .y_axis_label("Intensity (a.u.)")
@@ -832,6 +858,16 @@ pub fn format_intensity_axis(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    #[test]
+    fn single_peak_spectrum_gets_a_real_x_window() {
+        assert_eq!(single_peak_x_bounds(&[0.0]), Some((-1.0, 1.0)));
+        let (lo, hi) = single_peak_x_bounds(&[331.677]).unwrap();
+        assert!(lo < 331.677 && hi > 331.677);
+        assert!((hi - lo) > 20.0);
+        assert_eq!(single_peak_x_bounds(&[100.0, 200.0]), None);
+        assert_eq!(single_peak_x_bounds(&[]), None);
+    }
+
     #[test]
     fn wrapped_plot_controls_leave_axes_inside_card_height() {
         for width in [280.0, 760.0] {
