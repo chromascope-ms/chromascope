@@ -4,6 +4,40 @@ All notable changes to Chromascope. The format follows [Keep a Changelog](https:
 versions follow [Semantic Versioning](https://semver.org/). Each release page on GitHub carries the
 installers.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- **MS-Numpress mzML files now open.** MS-Numpress linear, positive integer (PIC) and short
+  logged float (SLOF) arrays, with or without zlib, now decode for both 32-bit and 64-bit
+  declarations. This includes real files whose linear m/z array is declared as 32-bit float.
+- **Stored chromatograms in `.mzML.gz`.** Gzip-compressed mzML files now expose their stored TIC
+  and SIC traces as well as their spectra.
+- **Actionable CDF error.** ANDI-MS CDF files report that ProteoWizard msconvert has no CDF reader
+  and point to OpenMS FileConverter or R mzR/xcms for converting to mzML.
+
+### Fixed
+
+- **Ion-mobility vendor files.** Vendor conversion now combines ion-mobility sub-scans into frame
+  spectra, so Waters and Bruker IMS files no longer fail on empty sub-scans. Total intensities
+  are preserved; no peak picking or intensity-changing filters are applied.
+- **Non-MS optical channels.** Vendor conversion now filters to MS spectra only (`msLevel 1-`),
+  so Agilent DAD/UV spectra no longer trip mzML validation.
+- **Signed stored chromatograms.** Stored traces preserve finite negative intensities (for example
+  Waters Xevo TQ-S baseline-subtracted TIC) and negative pre-injection times (Agilent DAD) instead
+  of rejecting the whole file.
+- **Scans without a start time.** Valid mzML scans that omit `scan start time` now open with a
+  0-minute fallback; malformed units and values are still rejected. This covers empty placeholder
+  scans, MALDI/TSF acquisitions and vendor conversions that omit the time.
+- **Double-max scan windows.** The `1.797693134862e308` upper-limit sentinel now falls back to
+  peak-array bounds instead of corrupting the m/z range.
+- **Single-peak spectra.** A one-peak spectrum (including vendor MS1 placeholders at m/z 0) now
+  gets a padded m/z axis and renders as a narrow peak instead of filling the plot; empty scans
+  show an explicit message.
+- **Real vendor and format coverage.** Verified against public data from Thermo, Agilent, SCIEX,
+  Waters, Bruker and Shimadzu, plus profile/centroid, positive/negative polarity, DDA, DIA, SIM,
+  SRM/MRM and ion-mobility files.
+
 ## [0.3.1] - 2026-10-25
 
 ### Fixed
