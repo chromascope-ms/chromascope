@@ -1534,7 +1534,6 @@ mod tests {
                 },
             ]));
         }
-        drop(frame);
         assert_eq!((sample, feature), (0, 1));
         if std::env::var_os("CHROMASCOPE_STATISTICS_PREVIEW").is_some() {
             crate::gui::test_render::save(

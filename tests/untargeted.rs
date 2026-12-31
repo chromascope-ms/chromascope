@@ -553,7 +553,6 @@ fn mcp_reference(root: &Path, req: &Request) {
         assert!(start.elapsed().as_secs() < 3, "{v}");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    drop(call);
     let outside = tempfile::tempdir().unwrap();
     let illegal = outside.path().join("forbidden.mzML");
     std::fs::write(&illegal, b"test-only unauthorized source").unwrap();
