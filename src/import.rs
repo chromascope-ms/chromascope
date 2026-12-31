@@ -103,7 +103,9 @@ pub fn save_msconvert(path: &Path) -> Result<(), String> {
 fn conversion_command(executable: &Path, source: &Path, output: &Path) -> Command {
     let mut command = Command::new(executable);
     // Expose SIM/SRM acquisitions as spectra for the spectrum-based viewer.
-    // No peak-picking or scan filters are applied.
+    // Combine ion-mobility scans into their frame spectra, and keep only MS
+    // spectra (msLevel 1-) so non-MS optical/DAD channels do not reach Chromascope.
+    // No peak-picking or intensity-changing filters are applied.
     command
         .arg(source)
         .args([
@@ -112,6 +114,9 @@ fn conversion_command(executable: &Path, source: &Path, output: &Path) -> Comman
             "--zlib",
             "--simAsSpectra",
             "--srmAsSpectra",
+            "--combineIonMobilitySpectra",
+            "--filter",
+            "msLevel 1-",
         ])
         .arg("--outdir")
         .arg(output);
@@ -150,6 +155,15 @@ pub fn prepare_input(
     }
     if !source.exists() {
         return Err(format!("Dataset does not exist: {}", source.display()));
+    }
+    if source
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("cdf"))
+    {
+        return Err(
+            "CDF (ANDI-MS) files cannot be opened: ProteoWizard msconvert has no CDF reader. Convert the file to mzML with a tool that supports ANDI-MS CDF (for example OpenMS FileConverter or R mzR/xcms) and open the mzML instead."
+                .into(),
+        );
     }
     let executable = executable.ok_or(
         "Vendor imports require ProteoWizard. Choose File > Vendor import settings → Locate msconvert, or add msconvert to PATH."
@@ -219,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conversion_preserves_paths_and_has_no_processing_filters() {
+    fn conversion_preserves_paths_and_has_no_peak_processing() {
         let cmd = conversion_command(
             Path::new("tools with spaces/msconvert.exe"),
             Path::new("data with spaces/sample.raw"),
@@ -238,10 +252,28 @@ mod tests {
                 "--zlib",
                 "--simAsSpectra",
                 "--srmAsSpectra",
+                "--combineIonMobilitySpectra",
+                "--filter",
+                "msLevel 1-",
                 "--outdir",
                 "output folder"
             ]
         );
+    }
+
+    #[test]
+    fn cdf_reports_that_msconvert_has_no_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdf = dir.path().join("run.CDF");
+        fs::write(&cdf, b"CDF\x01").unwrap();
+        let error = prepare_input(
+            &cdf,
+            Some(Path::new("missing-msconvert.exe")),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(error.contains("no CDF reader"), "{error}");
+        assert!(error.contains("Convert the file to mzML"), "{error}");
     }
 
     #[test]

@@ -14,8 +14,12 @@ fn main() {
         }
         _ => {
             // Targeted acquisitions need these options for spectral output.
-            if !args.iter().any(|s| s == "--simAsSpectra") || !args.iter().any(|s| s == "--srmAsSpectra") {
-                eprintln!("SIM/SRM spectrum import options are missing");
+            if !args.iter().any(|s| s == "--simAsSpectra")
+                || !args.iter().any(|s| s == "--srmAsSpectra")
+                || !args.iter().any(|s| s == "--combineIonMobilitySpectra")
+                || !args.iter().any(|s| s == "msLevel 1-")
+            {
+                eprintln!("required conversion options are missing");
                 std::process::exit(8);
             }
             let data = include_bytes!("../../test_file/data_dependent_02.mzML");
