@@ -100,7 +100,8 @@ eframe = { optional = true, version = "0.33.3", default-features = false, featur
     "wayland",  
 ] }
 log = "0.4"
-mzdata = "0.63"
+mzdata = { version = "0.63", features = ["numpress"] }
+numpress = { package = "numpress-rs", version = "1.1" }
 quick-xml = "0.30"
 flate2 = "1"
 mzsignal = { version = ">=1.1.5,<1.2.0", default-features = false, features = ["nalgebra"] }

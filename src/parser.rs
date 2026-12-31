@@ -19,11 +19,16 @@
 use crate::error::{ChromascopeError, Result};
 use crate::validation::DataBounds;
 use log::{debug, error, info, trace, warn};
-use mzdata::io::DetailLevel;
-use mzdata::spectrum::ScanPolarity;
+use mzdata::io::{DetailLevel, OffsetIndex};
+use mzdata::spectrum::bindata::{
+    BinaryArrayMap, BinaryCompressionType, BinaryDataArrayType, DataArray,
+};
+use mzdata::spectrum::{Chromatogram, MultiLayerSpectrum, ScanPolarity};
 use mzdata::{prelude::*, MZReader};
+use quick_xml::events::Event;
 use std::cmp::Ordering;
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
 
 /// How close, in Da, a scan's precursor m/z must be to the precursor m/z a trace asks for.
@@ -67,6 +72,170 @@ fn precursor_matches(description: &mzdata::spectrum::SpectrumDescription, target
     scan_precursor_mz(description).is_some_and(|mz| precursor_within_tolerance(mz, target))
 }
 
+/// Decode standard base64 with optional XML whitespace, returning `None` on invalid input.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for &byte in text {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits).wrapping_sub(1);
+        }
+    }
+    Some(out)
+}
+
+fn inflate_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = flate2::read::ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Decode MS-Numpress arrays that mzdata's lazy mode leaves encoded. mzdata 0.63
+/// does not implement PIC decoding and rejects linear-compressed arrays declared
+/// as 32-bit float, which real mzML writers emit.
+fn decode_numpress_array(array: &mut DataArray) {
+    if array.data.is_empty() {
+        return;
+    }
+    let compression = array.compression;
+    let zlib = matches!(
+        compression,
+        BinaryCompressionType::NumpressLinearZlib
+            | BinaryCompressionType::NumpressPICZlib
+            | BinaryCompressionType::NumpressSLOFZlib
+    );
+    let Some(mut raw) = decode_base64(&array.data) else {
+        return;
+    };
+    if zlib {
+        let Some(decoded) = inflate_zlib(&raw) else {
+            return;
+        };
+        raw = decoded;
+    }
+    let mut values = Vec::new();
+    let ok = match compression {
+        BinaryCompressionType::NumpressLinear | BinaryCompressionType::NumpressLinearZlib => {
+            numpress::decode_linear(&raw, &mut values).is_ok()
+        }
+        BinaryCompressionType::NumpressPIC | BinaryCompressionType::NumpressPICZlib => {
+            numpress::decode_pic(&raw, &mut values).is_ok()
+        }
+        BinaryCompressionType::NumpressSLOF | BinaryCompressionType::NumpressSLOFZlib => {
+            numpress::decode_slof(&raw, &mut values).is_ok()
+        }
+        _ => false,
+    };
+    if !ok {
+        return;
+    }
+    let linear = matches!(
+        compression,
+        BinaryCompressionType::NumpressLinear | BinaryCompressionType::NumpressLinearZlib
+    );
+    let store_as_f32 = !linear && matches!(array.dtype, BinaryDataArrayType::Float32);
+    if store_as_f32 {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            bytes.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+        array.data = bytes;
+        array.dtype = BinaryDataArrayType::Float32;
+    } else {
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        array.data = bytes;
+        array.dtype = BinaryDataArrayType::Float64;
+    }
+    array.compression = BinaryCompressionType::Decoded;
+}
+
+fn decode_array(array: &mut DataArray) {
+    match array.compression {
+        BinaryCompressionType::Decoded => {}
+        BinaryCompressionType::NumpressLinear
+        | BinaryCompressionType::NumpressPIC
+        | BinaryCompressionType::NumpressSLOF
+        | BinaryCompressionType::NumpressLinearZlib
+        | BinaryCompressionType::NumpressPICZlib
+        | BinaryCompressionType::NumpressSLOFZlib => decode_numpress_array(array),
+        _ => {
+            let _ = array.decode_and_store();
+        }
+    }
+}
+
+fn decode_arrays(arrays: &mut BinaryArrayMap) {
+    for (_, array) in arrays.iter_mut() {
+        decode_array(array);
+    }
+}
+
+fn decode_spectrum_arrays(mut spectrum: MultiLayerSpectrum) -> MultiLayerSpectrum {
+    if let Some(arrays) = spectrum.arrays.as_mut() {
+        decode_arrays(arrays);
+    }
+    spectrum
+}
+
+fn decode_chromatogram_arrays(mut chromatogram: Chromatogram) -> Chromatogram {
+    decode_arrays(&mut chromatogram.arrays);
+    chromatogram
+}
+
+/// mzdata's gzip reader builds only the spectrum index by streaming the file;
+/// build the chromatogram offset index as well so stored traces in `.mzML.gz`
+/// files are exposed like in plain mzML.
+fn build_gzip_chromatogram_index(path: &std::path::Path) -> Option<OffsetIndex> {
+    let decoder = flate2::read::MultiGzDecoder::new(File::open(path).ok()?);
+    let mut reader = quick_xml::Reader::from_reader(BufReader::new(decoder));
+    reader.trim_text(true);
+    let mut index = OffsetIndex::new("chromatogram".to_string());
+    let mut buffer = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer).ok()? {
+            Event::Start(event) if event.local_name().as_ref() == b"chromatogram" => {
+                let mut id = None;
+                for attribute in event.attributes().flatten() {
+                    if attribute.key.as_ref() == b"id" {
+                        id = attribute.unescape_value().ok().map(|v| v.into_owned());
+                        break;
+                    }
+                }
+                if let Some(id) = id {
+                    let offset = (reader.buffer_position() as u64)
+                        .saturating_sub(event.len() as u64)
+                        .saturating_sub(2);
+                    index.insert(id, offset);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    index.init = true;
+    Some(index)
+}
+
 enum DataReader {
     Plain(Box<MZReader<File>>),
     Gzip(Box<MZReader<mzdata::io::RestartableGzDecoder<std::io::BufReader<File>>>>),
@@ -78,10 +247,19 @@ impl DataReader {
             .to_ascii_lowercase()
             .ends_with(".mzml.gz")
         {
-            MZReader::<File>::open_gzipped_read_seek(File::open(path)?)
-                .map(|reader| Self::Gzip(Box::new(reader)))
+            let mut reader = MZReader::<File>::open_gzipped_read_seek(File::open(path)?)?;
+            if let mzdata::io::MZReaderType::MzML(inner) = &mut reader {
+                if inner.chromatogram_index.is_empty() {
+                    if let Some(index) = build_gzip_chromatogram_index(path) {
+                        *inner.chromatogram_index = index;
+                    }
+                }
+            }
+            reader.set_detail_level(DetailLevel::Lazy);
+            Ok(Self::Gzip(Box::new(reader)))
         } else {
             let mut reader = MZReader::open_path(path)?;
+            reader.set_detail_level(DetailLevel::Lazy);
             // A stale `<indexList>` (offsets from before the file was edited or truncated)
             // yields an empty index and mzdata does not fall back to scanning the file.
             if reader.len() == 0 {
@@ -105,24 +283,28 @@ impl DataReader {
         }
     }
     fn set_detail_level(&mut self, level: DetailLevel) {
+        // Keep mzdata in lazy mode; DataReader decodes each array (including
+        // the MS-Numpress variants mzdata 0.63 does not fully support).
+        let level = if matches!(level, DetailLevel::Full) {
+            DetailLevel::Lazy
+        } else {
+            level
+        };
         match self {
             Self::Plain(r) => r.set_detail_level(level),
             Self::Gzip(r) => r.set_detail_level(level),
         }
     }
-    fn iter(&mut self) -> Box<dyn Iterator<Item = mzdata::spectrum::MultiLayerSpectrum> + '_> {
+    fn iter(&mut self) -> Box<dyn Iterator<Item = MultiLayerSpectrum> + '_> {
         match self {
-            Self::Plain(r) => Box::new(r.iter()),
-            Self::Gzip(r) => Box::new(r.iter()),
+            Self::Plain(r) => Box::new(r.iter().map(decode_spectrum_arrays)),
+            Self::Gzip(r) => Box::new(r.iter().map(decode_spectrum_arrays)),
         }
     }
-    fn get_spectrum_by_index(
-        &mut self,
-        index: usize,
-    ) -> Option<mzdata::spectrum::MultiLayerSpectrum> {
+    fn get_spectrum_by_index(&mut self, index: usize) -> Option<MultiLayerSpectrum> {
         match self {
-            Self::Plain(r) => r.get_spectrum_by_index(index),
-            Self::Gzip(r) => r.get_spectrum_by_index(index),
+            Self::Plain(r) => r.get_spectrum_by_index(index).map(decode_spectrum_arrays),
+            Self::Gzip(r) => r.get_spectrum_by_index(index).map(decode_spectrum_arrays),
         }
     }
     fn count_chromatograms(&self) -> usize {
@@ -132,22 +314,23 @@ impl DataReader {
             Self::Gzip(r) => r.count_chromatograms(),
         }
     }
-    fn get_chromatogram_by_index(
-        &mut self,
-        index: usize,
-    ) -> Option<mzdata::spectrum::Chromatogram> {
+    fn get_chromatogram_by_index(&mut self, index: usize) -> Option<Chromatogram> {
         use mzdata::prelude::ChromatogramSource;
         match self {
-            Self::Plain(r) => r.get_chromatogram_by_index(index),
-            Self::Gzip(r) => r.get_chromatogram_by_index(index),
+            Self::Plain(r) => r
+                .get_chromatogram_by_index(index)
+                .map(decode_chromatogram_arrays),
+            Self::Gzip(r) => r
+                .get_chromatogram_by_index(index)
+                .map(decode_chromatogram_arrays),
         }
     }
     #[allow(dead_code)]
-    fn get_chromatogram_by_id(&mut self, id: &str) -> Option<mzdata::spectrum::Chromatogram> {
+    fn get_chromatogram_by_id(&mut self, id: &str) -> Option<Chromatogram> {
         use mzdata::prelude::ChromatogramSource;
         match self {
-            Self::Plain(r) => r.get_chromatogram_by_id(id),
-            Self::Gzip(r) => r.get_chromatogram_by_id(id),
+            Self::Plain(r) => r.get_chromatogram_by_id(id).map(decode_chromatogram_arrays),
+            Self::Gzip(r) => r.get_chromatogram_by_id(id).map(decode_chromatogram_arrays),
         }
     }
 }
@@ -655,12 +838,18 @@ impl MzData {
                             let lo = window.lower_bound as f64;
                             let hi = window.upper_bound as f64;
                             // Some converters write non-finite placeholders
-                            // (e.g. value="nan" for SIM data with no scan range).
+                            // (e.g. value="nan" for SIM data with no scan range)
+                            // or a double-max sentinel for the upper bound.
                             // mzdata's ScanWindow::is_empty only checks for 0/0,
-                            // so NaN slips through. Treat any malformed window
+                            // so these slip through. Treat any malformed window
                             // as missing and fall back to peak arrays below
                             // instead of failing the whole file open.
-                            if !lo.is_finite() || !hi.is_finite() || lo < 0. || hi < lo {
+                            if !lo.is_finite()
+                                || !hi.is_finite()
+                                || lo < 0.
+                                || hi < lo
+                                || hi > f64::MAX / 4.0
+                            {
                                 invalid_scan_windows += 1;
                                 continue;
                             }
@@ -900,9 +1089,9 @@ impl MzData {
                 )));
             }
             for (&t, &i) in times.iter().zip(intensities.iter()) {
-                if !t.is_finite() || !i.is_finite() || t < 0.0 || i < 0.0 {
+                if !t.is_finite() || !i.is_finite() {
                     return Err(ChromascopeError::MzDataError(format!(
-                        "Chromatogram {index} has non-finite or negative time/intensity"
+                        "Chromatogram {index} has non-finite time or intensity"
                     )));
                 }
             }
@@ -990,9 +1179,9 @@ impl MzData {
         let mut pairs: Vec<(f32, f32)> = Vec::with_capacity(times.len());
         for (&t, &i) in times.iter().zip(intensities.iter()) {
             let rt = t as f32;
-            if !rt.is_finite() || rt < 0.0 || !i.is_finite() || i < 0.0 {
+            if !rt.is_finite() || !i.is_finite() {
                 return Err(ChromascopeError::MzDataError(
-                    "Native chromatogram has non-finite or negative time/intensity".into(),
+                    "Native chromatogram has non-finite time or intensity".into(),
                 ));
             }
             pairs.push((rt, i));
@@ -3020,6 +3209,24 @@ pub(crate) mod tests {
         assert!(!tic.retention_time.is_empty());
     }
 
+    #[test]
+    fn test_double_max_scan_windows_fall_back_to_peak_arrays() {
+        let original = std::fs::read_to_string(get_test_file_path()).expect("read test mzML");
+        let text = original.replace(
+            "accession=\"MS:1000500\" name=\"scan window upper limit\" value=\"1000.0\"",
+            "accession=\"MS:1000500\" name=\"scan window upper limit\" value=\"1.797693134862e308\"",
+        );
+        assert!(text.contains("1.797693134862e308"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge-windows.mzML");
+        std::fs::write(&path, &text).unwrap();
+        let mut data = MzData::new();
+        data.open_msfile(&path)
+            .expect("double-max scan windows should fall back to peak arrays");
+        assert!(data.bounds.max_mz < 1.0e6, "{:?}", data.bounds);
+        assert!(data.bounds.max_mz > data.bounds.min_mz);
+    }
+
     /// Build a minimal chromatogram-only mzML (no `<spectrumList>`) with one
     /// stored TIC and one SRM transition, using uncompressed base64 arrays.
     ///
@@ -3164,6 +3371,66 @@ pub(crate) mod tests {
         assert_eq!(srm.intensity, vec![0.0, 100.0, 10.0]);
 
         assert!(data.get_native_chromatogram(2).is_err());
+    }
+
+    #[test]
+    fn test_native_chromatogram_allows_finite_negative_intensity() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_chromatogram_only_mzml(&dir, "chrom-only.mzML");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let encode_f32 = |values: &[f32]| {
+            B64.encode(
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let encode_f64 = |values: &[f64]| {
+            B64.encode(
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let text = text
+            .replacen(
+                &encode_f32(&[10.0, 20.0, 15.0, 5.0]),
+                &encode_f32(&[-10.0, 20.0, 15.0, 5.0]),
+                1,
+            )
+            .replacen(
+                &encode_f64(&[1.0, 2.0, 3.0, 4.0]),
+                &encode_f64(&[-1.0, 0.0, 1.0, 2.0]),
+                1,
+            );
+        let negative = dir.path().join("signed-tic.mzML");
+        std::fs::write(&negative, text).unwrap();
+        let mut data = MzData::new();
+        data.open_msfile(&negative)
+            .expect("signed baseline TIC should open");
+        let tic = data.get_native_chromatogram(0).unwrap();
+        assert_eq!(tic.intensity, vec![-10.0, 20.0, 15.0, 5.0]);
+        assert_eq!(tic.retention_time, vec![-1.0, 0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_gzipped_chromatogram_only_file_exposes_stored_traces() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_chromatogram_only_mzml(&dir, "chrom-only.mzML");
+        let gz_path = dir.path().join("chrom-only.mzML.gz");
+        let mut encoder = GzEncoder::new(File::create(&gz_path).unwrap(), Compression::default());
+        encoder.write_all(&std::fs::read(&path).unwrap()).unwrap();
+        encoder.finish().unwrap();
+        let mut data = MzData::new();
+        data.open_msfile(&gz_path)
+            .expect("gzipped chromatogram-only file should open");
+        assert_eq!(data.available_chromatograms.len(), 2);
+        assert_eq!(data.read_native_chromatogram_infos().unwrap().0.len(), 2);
     }
 
     #[test]

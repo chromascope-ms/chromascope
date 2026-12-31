@@ -30,26 +30,135 @@ fn real_msconvert_targeted_vendor_acquisition_has_spectra_and_xic() {
         assert!(run.bounds.scan_count > 0);
         let mut data = chromascope::MzData::new();
         data.open_msfile(&PathBuf::from(&run.path)).unwrap();
-        let (ms, polarity, precursor, _, _) = run.scan_filters[0];
-        let tic = data.get_tic(ms, polarity, None, precursor).unwrap();
-        assert!(!tic.index.is_empty());
-        assert!(tic.intensity.iter().any(|&i| i > 0.0));
-        let spectrum = data.get_mass_spectrum_by_index(tic.index[0]).unwrap();
-        assert!(!spectrum.mz.is_empty());
-        let xic = data
-            .get_xic(spectrum.mz[0], ms, polarity, 10.0, precursor)
-            .unwrap();
-        assert_eq!(xic.index, tic.index);
-        assert!(xic.intensity.iter().any(|&i| i > 0.0));
+        if run.scan_filters.is_empty() {
+            // SRM/MRM acquisitions can legitimately be chromatogram-only (no <spectrumList>).
+            assert!(
+                !run.chromatograms.is_empty(),
+                "{}: run has neither spectra nor stored chromatograms",
+                run.name
+            );
+            let stored = run
+                .chromatograms
+                .iter()
+                .find(|c| c.point_count > 0 && c.max_intensity > 0.0)
+                .unwrap_or_else(|| panic!("{}: no non-zero stored chromatogram", run.name));
+            let trace = data.get_native_chromatogram(stored.index).unwrap();
+            assert_eq!(trace.retention_time.len(), stored.point_count);
+            assert!(trace.intensity.iter().any(|&i| i > 0.0));
+            let transitions: Vec<_> = run
+                .chromatograms
+                .iter()
+                .filter(|c| c.label.starts_with("SRM "))
+                .collect();
+            for transition in &transitions {
+                assert!(
+                    transition.precursor_mz.is_some_and(|v| v > 0.0)
+                        && transition.product_mz.is_some_and(|v| v > 0.0),
+                    "{}: SRM label without Q1/Q3: {}",
+                    run.name,
+                    transition.label
+                );
+            }
+            println!(
+                "{}: {} stored chromatograms, {} SRM transitions (first: {})",
+                run.name,
+                run.chromatograms.len(),
+                transitions.len(),
+                transitions
+                    .first()
+                    .map(|c| c.label.as_str())
+                    .unwrap_or("none")
+            );
+            continue;
+        }
+        // Pick the first scan filter that contains a usable MS peak. Profile
+        // scans and some sparse centroid scans start with zero-intensity
+        // samples, and some vendor spectra can contain a placeholder m/z 0.
+        let mut checked = None;
+        for &(ms, polarity, precursor, _, _) in &run.scan_filters {
+            let Ok(tic) = data.get_tic(ms, polarity, None, precursor) else {
+                continue;
+            };
+            if tic.index.is_empty() || !tic.intensity.iter().any(|&i| i > 0.0) {
+                continue;
+            }
+            let mut selected = None;
+            for &index in &tic.index {
+                let spectrum = data.get_mass_spectrum_by_index(index).unwrap();
+                assert_eq!(spectrum.mz.len(), spectrum.intensity.len());
+                if let Some((&mz, _)) = spectrum
+                    .mz
+                    .iter()
+                    .zip(&spectrum.intensity)
+                    .find(|(&mz, &intensity)| mz > 0.0 && intensity > 0.0)
+                {
+                    selected = Some((mz, index));
+                    break;
+                }
+            }
+            let Some((peak_mz, scan_index)) = selected else {
+                continue;
+            };
+            let xic = data
+                .get_xic(peak_mz, ms, polarity, 10.0, precursor)
+                .unwrap();
+            assert_eq!(xic.index, tic.index);
+            assert!(xic.intensity.iter().any(|&i| i > 0.0));
+            checked = Some((
+                tic.index.len(),
+                xic.index.len(),
+                scan_index,
+                peak_mz,
+                precursor,
+                ms,
+            ));
+            break;
+        }
+        let (tic_points, xic_points, scan_index, peak_mz, precursor, ms) = checked
+            .unwrap_or_else(|| panic!("{}: no scan filter had a usable positive peak", run.name));
         println!(
-            "{}: {} spectra, {} TIC points, {} XIC points",
+            "{}: {} spectra, {} TIC points, {} XIC points (MS{} scan {} peak m/z {:.5}, precursor {:?})",
             run.name,
             run.bounds.scan_count,
-            tic.index.len(),
-            xic.index.len()
+            tic_points,
+            xic_points,
+            ms,
+            scan_index,
+            peak_mz,
+            precursor
         );
     }
     drop(workspace);
+}
+
+#[test]
+fn numpress_mzml_fixtures_decode_peaks() {
+    use mzdata::spectrum::ScanPolarity;
+    for (name, path) in [
+        ("linear", "tests/fixtures/numpress_linear.mzML"),
+        ("pic", "tests/fixtures/numpress_pic.mzML"),
+        ("slof", "tests/fixtures/numpress_slof.mzML"),
+    ] {
+        let mut data = chromascope::MzData::new();
+        data.open_msfile(&PathBuf::from(path))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(data.bounds.scan_count, 2, "{name}");
+        let spectrum = data
+            .get_mass_spectrum_by_index(0)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spectrum.mz.len(), 3, "{name}");
+        for (got, expected) in spectrum.mz.iter().zip([100.0, 200.0, 300.0]) {
+            assert!((got - expected).abs() < 0.01, "{name}: {got} vs {expected}");
+        }
+        assert!(
+            spectrum.intensity.iter().all(|&i| i > 0.0),
+            "{name}: {:?}",
+            spectrum.intensity
+        );
+        let tic = data.get_tic(1, ScanPolarity::Positive, None, None).unwrap();
+        assert_eq!(tic.index.len(), 2, "{name}");
+        assert!(tic.intensity.iter().any(|&i| i > 0.0), "{name}");
+    }
 }
 
 #[test]

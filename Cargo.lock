@@ -699,6 +699,7 @@ dependencies = [
  "mzdata",
  "mzsignal",
  "nalgebra",
+ "numpress-rs",
  "quick-xml 0.30.0",
  "rayon",
  "rfd",
@@ -2112,6 +2113,7 @@ dependencies = [
  "memchr",
  "mzpeaks",
  "num-traits",
+ "numpress-rs",
  "quick-xml 0.30.0",
  "regex",
  "sha1",
@@ -2325,6 +2327,12 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "numpress-rs"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "946aff86b57fa697da00db24358cbc55d4afab1790df88f1f185a32d640db79d"
 
 [[package]]
 name = "objc"
